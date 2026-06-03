@@ -52,7 +52,7 @@ class JiraClient:
         safe_terms = []
         for term in customer_terms:
             escaped = term.replace("\\", "\\\\").replace('"', '\\"')
-            safe_terms.append(f'text ~ "{escaped}"')
+            safe_terms.append(f'text ~ "\\"{escaped}\\""')
         if not safe_terms:
             return ""
         return "(" + " OR ".join(safe_terms) + ")"
@@ -84,17 +84,23 @@ class JiraClient:
 
     def search_open_cep(self, customer_terms: list[str], max_results: int = 50) -> list[dict[str, Any]]:
         clause = self._text_clause(customer_terms)
-        jql = f"project = CEP AND statusCategory != Done AND {clause}"
+        jql = f"project = CEP AND statusCategory != Done"
+        if clause:
+            jql += f" AND {clause}"
         return self.search_jql(jql=jql, fields=_jira_fields(), max_results=max_results)
 
     def search_open_asel2(self, customer_terms: list[str], max_results: int = 50) -> list[dict[str, Any]]:
         clause = self._text_clause(customer_terms)
-        jql = f"project = ASEL2 AND statusCategory != Done AND {clause}"
+        jql = "project = ASEL2 AND statusCategory != Done"
+        if clause:
+            jql += f" AND {clause}"
         return self.search_jql(jql=jql, fields=_jira_fields(), max_results=max_results)
 
     def search_open_cri(self, customer_terms: list[str], max_results: int = 100) -> list[dict[str, Any]]:
         clause = self._text_clause(customer_terms)
-        jql = f'issuetype = "Customer Reported Issue" AND statusCategory != Done AND {clause}'
+        jql = 'issuetype = "Customer Reported Issue" AND statusCategory != Done'
+        if clause:
+            jql += f" AND {clause}"
         return self.search_jql(jql=jql, fields=_jira_fields(), max_results=max_results)
 
 
@@ -106,6 +112,7 @@ class FreshdeskClient:
 
     def __post_init__(self) -> None:
         self._status_map_cache: dict[int, str] | None = None
+        self._status_category_cache: dict[int, str] | None = None
 
     def _request(self, path: str, params: dict[str, Any] | None = None) -> Any:
         query = f"?{urllib.parse.urlencode(params)}" if params else ""
@@ -170,18 +177,45 @@ class FreshdeskClient:
         payload = self._request("/api/v2/ticket_fields")
         status_field = next((f for f in payload if f.get("name") == "status"), None)
         mapping: dict[int, str] = {}
+        categories: dict[int, str] = {}
 
         if status_field:
-            for choice in status_field.get("choices", []):
-                raw_value = choice.get("value")
-                label = (choice.get("label") or choice.get("name") or "").strip()
-                if raw_value is None or not label:
-                    continue
-                try:
-                    status_id = int(raw_value)
-                except (TypeError, ValueError):
-                    continue
-                mapping[status_id] = label
+            choices = status_field.get("choices", [])
+            if isinstance(choices, dict):
+                for raw_value, choice_value in choices.items():
+                    try:
+                        status_id = int(raw_value)
+                    except (TypeError, ValueError):
+                        continue
+
+                    label = ""
+                    category = ""
+                    if isinstance(choice_value, list):
+                        if choice_value:
+                            label = str(choice_value[0]).strip()
+                        if len(choice_value) > 1:
+                            category = str(choice_value[1]).strip()
+                    else:
+                        label = str(choice_value).strip()
+
+                    if not label:
+                        continue
+                    mapping[status_id] = label
+                    categories[status_id] = category or label
+            elif isinstance(choices, list):
+                for choice in choices:
+                    if not isinstance(choice, dict):
+                        continue
+                    raw_value = choice.get("value")
+                    label = (choice.get("label") or choice.get("name") or "").strip()
+                    if raw_value is None or not label:
+                        continue
+                    try:
+                        status_id = int(raw_value)
+                    except (TypeError, ValueError):
+                        continue
+                    mapping[status_id] = label
+                    categories[status_id] = str(choice.get("category") or label)
 
         if not mapping:
             mapping = {
@@ -190,13 +224,22 @@ class FreshdeskClient:
                 4: "Resolved",
                 5: "Closed",
             }
+            categories = mapping.copy()
 
         self._status_map_cache = mapping
+        self._status_category_cache = categories
         return mapping
 
     def is_open_status(self, status_id: int) -> bool:
-        status_name = self.status_map().get(status_id, f"Status {status_id}").lower()
-        return "closed" not in status_name and "resolved" not in status_name
+        self.status_map()
+        status_name = (self._status_map_cache or {}).get(status_id, f"Status {status_id}").lower()
+        category = (self._status_category_cache or {}).get(status_id, status_name).lower()
+        return (
+            "closed" not in status_name
+            and "resolved" not in status_name
+            and "closed" not in category
+            and "resolved" not in category
+        )
 
     def tickets_for_company(self, company_id: int, max_pages: int = 8) -> list[dict[str, Any]]:
         all_tickets: list[dict[str, Any]] = []
@@ -256,4 +299,3 @@ def _jira_fields() -> list[str]:
         "customfield_10599",  # Account name
         "customfield_12419",  # Account Name
     ]
-
